@@ -15,6 +15,7 @@ import { clearAdminSession, getAdminToken, getAdminUser } from "@/lib/adminSessi
 import { io } from "socket.io-client";
 import { playDingSound } from "@/lib/soundUtils";
 import { isDelayAlertForCurrentUser } from "@/lib/delayAlerts";
+import { isInCurrentSession, localDateKey, roomLabel } from "@/lib/queueSession";
 import NurseHeader from "@/components/admin/NurseHeader";
 import LabTestPicker from "@/components/admin/LabTestPicker";
 import { useSidebar } from "@/components/admin/SidebarContext";
@@ -58,7 +59,7 @@ export default function NurseQueueDashboard() {
     const [newRecordData, setNewRecordData] = useState({
         title: "OPD Consultation",
         type: "consultations",
-        date: new Date().toISOString().substring(0, 10),
+        date: localDateKey(),
         description: "",
         diagnosis: "",
         medications: "",
@@ -142,7 +143,7 @@ export default function NurseQueueDashboard() {
     const defaultShareExpiry = () => {
         const d = new Date();
         d.setDate(d.getDate() + 30);
-        return d.toISOString().substring(0, 10);
+        return localDateKey(d);
     };
 
     const openInstructionShare = async (patient: { id: string; fullName: string; doctorId: string; doctorName: string }) => {
@@ -281,7 +282,7 @@ export default function NurseQueueDashboard() {
         setNewRecordData({
             title: rec.title || "OPD Consultation",
             type: rec.type || "consultations",
-            date: rec.date ? new Date(rec.date).toISOString().substring(0, 10) : new Date().toISOString().substring(0, 10),
+            date: rec.date ? localDateKey(new Date(rec.date)) : localDateKey(),
             description: rec.description || "",
             diagnosis: rec.diagnosis || "",
             medications: rec.medications || "",
@@ -323,7 +324,7 @@ export default function NurseQueueDashboard() {
                 setNewRecordData({
                     title: "OPD Consultation",
                     type: "consultations",
-                    date: new Date().toISOString().substring(0, 10),
+                    date: localDateKey(),
                     description: "",
                     diagnosis: "",
                     medications: "",
@@ -401,10 +402,12 @@ export default function NurseQueueDashboard() {
     // Unpaid patients keep their token but are kept out of the queue until they pay
     const isPaid = (appt: any) => appt.paymentStatus?.toLowerCase() === "paid";
 
+    // Today's paid patients of the session this doctor is running (or about to run) only
     const getDoctorTodayAppointments = (doctorDocId: string) => {
+        const doctor = doctors.find(d => d._id === doctorDocId);
         const todayList = appointments.filter(appt => {
             const apptDocId = appt.doctorId?._id || appt.doctorId;
-            return apptDocId === doctorDocId && isToday(appt.date) && appt.status !== 'cancelled' && isPaid(appt);
+            return apptDocId === doctorDocId && isToday(appt.date) && appt.status !== 'cancelled' && isPaid(appt) && isInCurrentSession(appt, doctor);
         }).sort((a, b) => {
             if (a.queueNumber && b.queueNumber) return a.queueNumber - b.queueNumber;
             return new Date(a.createdAt || a.date).getTime() - new Date(b.createdAt || b.date).getTime();
@@ -593,10 +596,7 @@ export default function NurseQueueDashboard() {
     };
 
     const getMaxQueueNumber = (doctorDocId: string) => {
-        const doctorTodayAppts = appointments.filter(appt => {
-            const apptDocId = appt.doctorId?._id || appt.doctorId;
-            return apptDocId === doctorDocId && isToday(appt.date) && appt.status !== 'cancelled' && isPaid(appt);
-        });
+        const doctorTodayAppts = getDoctorTodayAppointments(doctorDocId);
 
         const maxQ = doctorTodayAppts.reduce((max, appt) => {
             const qNum = appt.queueNumber || 0;
@@ -618,18 +618,13 @@ export default function NurseQueueDashboard() {
         const found = direction === 1
             ? tokens.filter(t => t > currentQueueNumber).sort((a, b) => a - b)[0]
             : tokens.filter(t => t < currentQueueNumber).sort((a, b) => b - a)[0];
+        // No earlier patient in this session: stay put rather than step into another session's tokens
+        if (found === undefined && direction === -1) return currentQueueNumber;
         return found ?? Math.max(0, currentQueueNumber + direction);
     };
 
     const getActiveAppointmentId = (doctorDocId: string, currentQueueNumber: number) => {
-        const matched = appointments.find(appt => {
-            const apptDocId = appt.doctorId?._id || appt.doctorId;
-            return apptDocId === doctorDocId && 
-                   appt.queueNumber === currentQueueNumber && 
-                   isToday(appt.date) && 
-                   appt.status !== 'cancelled' &&
-                   isPaid(appt);
-        });
+        const matched = getDoctorTodayAppointments(doctorDocId).find(appt => appt.queueNumber === currentQueueNumber && appt.status !== 'completed');
         return matched ? matched._id : undefined;
     };
 
@@ -763,7 +758,7 @@ export default function NurseQueueDashboard() {
                                         <div className="min-w-0">
                                             <CardTitle className="text-lg sm:text-xl text-slate-800 font-bold truncate">{doc.name}</CardTitle>
                                             <CardDescription className="text-xs sm:text-sm font-semibold text-slate-500 truncate">
-                                                {doc.specialization} • Room: {doc.allocatedRoom || "Unassigned"}
+                                                {doc.specialization} • {roomLabel(doc.allocatedRoom) || "Room unassigned"}
                                             </CardDescription>
                                         </div>
                                     </div>
@@ -865,6 +860,8 @@ export default function NurseQueueDashboard() {
                                             size="icon"
                                             className="h-12 w-12 sm:h-14 sm:w-14 rounded-full border-2 border-slate-200 hover:bg-slate-100 active:scale-95 shrink-0"
                                             disabled={!doc.sessionStarted || saving[doc._id]}
+                                            aria-label="Previous patient"
+                                            title="Previous patient"
                                         >
                                             <Minus className="h-5 w-5 sm:h-6 sm:w-6 text-slate-600" />
                                         </Button>
@@ -884,6 +881,8 @@ export default function NurseQueueDashboard() {
                                             className="h-12 w-12 sm:h-14 sm:w-14 rounded-full bg-slate-900 hover:bg-slate-800 text-white shadow-lg shadow-slate-200 active:scale-95 shrink-0"
                                             size="icon"
                                             disabled={!doc.sessionStarted || saving[doc._id]}
+                                            aria-label="Complete current patient and call the next"
+                                            title="Next patient"
                                         >
                                             <Plus className="h-5 w-5 sm:h-6 sm:w-6" />
                                         </Button>
@@ -957,7 +956,7 @@ export default function NurseQueueDashboard() {
                                                             setNewRecordData({
                                                                 title: "OPD Consultation",
                                                                 type: "consultations",
-                                                                date: new Date().toISOString().substring(0, 10),
+                                                                date: localDateKey(),
                                                                 description: "",
                                                                 diagnosis: "",
                                                                 medications: "",
@@ -1066,7 +1065,7 @@ export default function NurseQueueDashboard() {
                                                                             setNewRecordData({
                                                                                 title: "OPD Consultation",
                                                                                 type: "consultations",
-                                                                                date: new Date().toISOString().substring(0, 10),
+                                                                                date: localDateKey(),
                                                                                 description: "",
                                                                                 diagnosis: "",
                                                                                 medications: "",
@@ -1149,7 +1148,7 @@ export default function NurseQueueDashboard() {
                                         setNewRecordData({
                                             title: "OPD Consultation",
                                             type: "consultations",
-                                            date: new Date().toISOString().substring(0, 10),
+                                            date: localDateKey(),
                                             description: "",
                                             diagnosis: "",
                                             medications: "",
@@ -1527,7 +1526,7 @@ export default function NurseQueueDashboard() {
                                         <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">3. Link Expiry Date</label>
                                         <DatePicker
                                             value={shareExpiry}
-                                            min={new Date().toISOString().substring(0, 10)}
+                                            min={localDateKey()}
                                             onChange={setShareExpiry}
                                             placeholder="Select expiry date"
                                         />

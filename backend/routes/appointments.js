@@ -12,6 +12,7 @@ import { protect as auth, protect, authorize } from "../middleware/authRole.js";
 import Patient from "../models/Patient.js";
 import { UNPAID_HOLD_MINUTES } from "../config/fees.js";
 import { buildWidgetStatus } from "../utils/widgetStatus.js";
+import { canViewAppointment, isBadIdError } from "../utils/queueAccess.js";
 import {
   findBookableSession,
   getSessionAvailability,
@@ -214,6 +215,10 @@ router.get("/queue-status/:id", auth, async (req, res) => {
     if (!myAppointment) {
       return res.status(404).json({ msg: "Appointment not found" });
     }
+    // Patients may only see their own booking (their doctor and hospital staff may see it too)
+    if (!canViewAppointment(req.user, myAppointment)) {
+      return res.status(403).json({ msg: "Not authorized" });
+    }
 
     const awaitingPayment = myAppointment.paymentStatus !== "paid";
     const myToken = myAppointment.queueNumber || null;
@@ -233,6 +238,7 @@ router.get("/queue-status/:id", auth, async (req, res) => {
     });
 
   } catch (err) {
+    if (isBadIdError(err)) return res.status(400).json({ msg: "Invalid appointment id." });
     console.error("Queue Status Error:", err.message);
     res.status(500).send("Server Error");
   }

@@ -70,6 +70,13 @@ export default function PatientDashboardScreen() {
         return Boolean(appt.date) && new Date(appt.date).toDateString() === new Date().toDateString();
     };
 
+    // Paid patients ahead. The server's count skips unpaid tokens; "my token - current token"
+    // counts them too, so it is only a fallback for when the server gave no number.
+    const aheadFrom = (serverValue: any, myToken: number, currentToken: number): number =>
+        serverValue !== undefined && serverValue !== null && !Number.isNaN(Number(serverValue))
+            ? Number(serverValue)
+            : Math.max(0, myToken - currentToken);
+
     const upcomingAppointmentRef = React.useRef(upcomingAppointment);
     const socketRef = React.useRef<any>(null);
     useEffect(() => {
@@ -112,6 +119,32 @@ export default function PatientDashboardScreen() {
         });
         socketRef.current = socket;
 
+        // Live events say which token is being served, not how many PAID patients are ahead of
+        // this one; fetch that count from the server shortly after the queue moves
+        let aheadTimer: ReturnType<typeof setTimeout> | null = null;
+        const refreshPeopleAhead = () => {
+            if (aheadTimer) return;
+            aheadTimer = setTimeout(async () => {
+                aheadTimer = null;
+                const appt = upcomingAppointmentRef.current;
+                const patientId = user?._id || user?.id;
+                if (!appt?._id || !patientId) return;
+                try {
+                    const res = await fetch(`${API_URL}/queue/patient/${patientId}?appointmentId=${appt._id}`, {
+                        headers: { 'Authorization': `Bearer ${token}`, 'ngrok-skip-browser-warning': 'true' }
+                    });
+                    if (!res.ok) return;
+                    const q = await res.json();
+                    if (q?.peopleAhead === undefined || q?.peopleAhead === null) return;
+                    const ahead = Number(q.peopleAhead);
+                    setUpcomingAppointment((prev: any) => prev ? ({ ...prev, peopleAhead: ahead }) : prev);
+                    setQueueData((prev: any) => prev ? ({ ...prev, peopleAhead: ahead }) : prev);
+                } catch {
+                    // keep the last known count; the next event or refresh tries again
+                }
+            }, 300);
+        };
+
         socket.on("connect", () => {
             console.log("🔌 Patient App Connected to Socket.IO Server");
             const currentAppt = upcomingAppointmentRef.current;
@@ -139,7 +172,9 @@ export default function PatientDashboardScreen() {
                 if (isLiveForAppt(currentAppt, updatedDoc._id)) {
                     const myToken = Number(currentAppt.queueNumber) || 1;
                     const currentToken = Number(updatedDoc.currentQueueNumber ?? 0);
-                    const peopleAhead = Math.max(0, myToken - currentToken);
+                    // Keep the last server count until the fresh one arrives
+                    const peopleAhead = aheadFrom(upcomingAppointmentRef.current?.peopleAhead, myToken, currentToken);
+                    refreshPeopleAhead();
                     const allocatedRoom = updatedDoc.allocatedRoom || currentAppt.allocatedRoom || "Room TBA";
                     const sessionStarted = Boolean(updatedDoc.sessionStarted);
 
@@ -185,7 +220,10 @@ export default function PatientDashboardScreen() {
                 if (isLiveForAppt(currentAppt, payload.doctorId)) {
                     const myToken = Number(currentAppt.queueNumber) || 1;
                     const currentToken = Number(payload.currentToken ?? payload.currentServingNumber ?? 0);
-                    const peopleAhead = Math.max(0, myToken - currentToken);
+                    // The doctor-room event for this patient's own token carries the server count
+                    const ownEvent = payload.patientQueueNumber !== undefined && Number(payload.patientQueueNumber) === myToken;
+                    const peopleAhead = aheadFrom(ownEvent ? payload.peopleAhead : upcomingAppointmentRef.current?.peopleAhead, myToken, currentToken);
+                    if (!ownEvent) refreshPeopleAhead();
 
                     setUpcomingAppointment((prev: any) => prev ? ({
                         ...prev,
@@ -260,6 +298,7 @@ export default function PatientDashboardScreen() {
         });
 
         return () => {
+            if (aheadTimer) clearTimeout(aheadTimer);
             socket.disconnect();
             socketRef.current = null;
         };
@@ -332,7 +371,7 @@ export default function PatientDashboardScreen() {
                     appt.ongoingToken ??
                     0
                 );
-                const peopleAhead = Math.max(0, myToken - currentToken);
+                const peopleAhead = aheadFrom(liveQueue?.peopleAhead, myToken, currentToken);
                 const allocatedRoom = liveQueue?.allocatedRoom || widgetData?.room || appt.allocatedRoom || "Room TBA";
                 const sessionStarted = Boolean(
                     liveQueue?.sessionStarted ||
@@ -518,7 +557,7 @@ export default function PatientDashboardScreen() {
                 upcomingAppointment.ongoingToken ??
                 0
             );
-            const fallbackPeopleAhead = Math.max(0, fallbackMyToken - fallbackCurrentToken);
+            const fallbackPeopleAhead = aheadFrom(queueData?.peopleAhead ?? upcomingAppointment.peopleAhead, fallbackMyToken, fallbackCurrentToken);
 
             setQueueData((prev: any) => ({
                 ...(prev || {}),
@@ -564,7 +603,7 @@ export default function PatientDashboardScreen() {
                     upcomingAppointment?.currentToken ??
                     0
                 );
-                const peopleAhead = Math.max(0, myToken - currentToken);
+                const peopleAhead = aheadFrom(qData?.peopleAhead, myToken, currentToken);
                 const allocatedRoom = qData?.allocatedRoom || wData?.room || upcomingAppointment?.allocatedRoom || "Room TBA";
                 const sessionStarted = Boolean(qData?.sessionStarted || wData?.state === 'queue' || upcomingAppointment?.sessionStarted);
 

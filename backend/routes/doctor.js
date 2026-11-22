@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 import bcrypt from "bcryptjs"; 
 import Doctor from "../models/Doctor.js";
 import { isArrivedToday, isSessionLive, clearStaleSession } from "../utils/doctorSession.js";
+import { claimArrival } from "../utils/queueAccess.js";
 import HospitalFinance from "../models/Finance.js"; 
 import Appointment from "../models/Appointment.js";
 import SurgeryRecord from "../models/SurgeryRecord.js"; 
@@ -225,7 +226,10 @@ router.put("/change-password", auth, async (req, res) => {
 // ---------------------------------------------
 router.put("/delay-status", auth, async (req, res) => {
   try {
-    const { status } = req.body;
+    const status = typeof req.body?.status === "string" ? req.body.status.trim() : "";
+    if (!status || status.length > 60) {
+      return res.status(400).json({ msg: "Choose a channeling status." });
+    }
     const doctor = await Doctor.findById(req.user.id);
     if (!doctor) return res.status(404).json({ msg: "Doctor not found" });
 
@@ -296,11 +300,16 @@ router.put("/delay-status", auth, async (req, res) => {
 // ---------------------------------------------
 router.put("/arrival-status", auth, async (req, res) => {
   try {
-    const { isArrived } = req.body;
+    const { isArrived } = req.body || {};
+    if (typeof isArrived !== "boolean") {
+      return res.status(400).json({ msg: "isArrived must be true or false." });
+    }
     const doctor = await Doctor.findById(req.user.id);
     if (!doctor) return res.status(404).json({ msg: "Doctor not found" });
 
-    const previousArrived = doctor.isArrived;
+    // Patients are told only by the request that actually checks the doctor in today
+    const arrivedNow = isArrived === true && !isArrivedToday(doctor) ? await claimArrival(doctor._id) : false;
+    const previousArrived = !arrivedNow;
     doctor.isArrived = isArrived;
     if (isArrived === true) {
       clearStaleSession(doctor);

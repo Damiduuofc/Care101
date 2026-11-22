@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { isValidPhone, PHONE_HINT } from "../utils/phone.js";
 import { loginLimiter, resetRequestLimiter, otpCheckLimiter } from "../utils/rateLimit.js";
 import { escapeRegex } from "../utils/access.js";
+import { isAllocatedNurse, isWholeNumber, claimArrival, isBadIdError } from "../utils/queueAccess.js";
 import express from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -417,6 +418,14 @@ router.put("/appointments/:id", protect, authorize(ROLES.DESK), async (req, res)
     let appointment = await Appointment.findById(req.params.id);
 
     if (!appointment) return res.status(404).json({ msg: "Not found" });
+
+    // Nurses handle only the patients of doctors allocated to them
+    if (req.user?.role === "nurse") {
+      const apptDoctor = await Doctor.findById(appointment.doctorId);
+      if (!apptDoctor || !(await isAllocatedNurse(req.user.id, apptDoctor))) {
+        return res.status(403).json({ msg: "This patient's doctor is not allocated to you." });
+      }
+    }
 
     if (appointment.status && appointment.status.toLowerCase() === "cancelled") {
       return res.status(400).json({ msg: "Cannot edit a Cancelled appointment" });
@@ -1223,7 +1232,22 @@ const syncTodaySchedulesToDoctors = async (io) => {
 router.get("/doctors", protect, authorize(["system_admin", "receptionist", "nurse"]), async (req, res) => {
   try {
     await syncTodaySchedulesToDoctors(req.io);
-    const doctors = await Doctor.find().select("name specialization isArrived allocatedRoom allocatedNurse channelingTime channelingStatus phone profileImage sessionStarted sessionEndedToday currentQueueNumber").lean();
+    const [doctors, todaysOpen] = await Promise.all([
+      Doctor.find().select("name specialization isArrived lastArrivalDate allocatedRoom allocatedNurse channelingTime channelingStatus phone profileImage sessionStarted sessionEndedToday currentQueueNumber activeScheduleId").lean(),
+      ScheduleRequest.find({ status: "approved", sessionEnded: { $ne: true }, date: dayRange(new Date()) }).sort({ startTime: 1 }).lean(),
+    ]);
+    // The session each doctor's nurse screens should show (same rule as the live room/nurse),
+    // so a nurse never sees or steps through another session's patients
+    const openByDoctor = new Map();
+    for (const s of todaysOpen) {
+      const key = String(s.doctorId);
+      if (!openByDoctor.has(key)) openByDoctor.set(key, []);
+      openByDoctor.get(key).push(s);
+    }
+    for (const d of doctors) {
+      const session = d.sessionEndedToday ? null : pickCurrentSession(openByDoctor.get(String(d._id)) || [], d);
+      d.currentSessionId = session?._id || null;
+    }
     res.json(doctors);
   } catch (err) {
     res.status(500).send("Server Error");
@@ -1233,17 +1257,48 @@ router.get("/doctors", protect, authorize(["system_admin", "receptionist", "nurs
 // Updated Doctor Status Route with Notification Trigger
 router.put("/doctors/:id/status", protect, authorize(["system_admin", "receptionist", "nurse"]), async (req, res) => {
   try {
-    const { isArrived, allocatedRoom, allocatedNurse, channelingTime, channelingStatus, sessionStarted, currentQueueNumber } = req.body;
+    const { isArrived, allocatedRoom, allocatedNurse, channelingTime, channelingStatus, sessionStarted, currentQueueNumber: rawQueueNumber } = req.body || {};
+
+    // Reject malformed input with a clear message instead of a server error
+    const badInput =
+      (isArrived !== undefined && typeof isArrived !== "boolean") ||
+      (sessionStarted !== undefined && typeof sessionStarted !== "boolean") ||
+      (rawQueueNumber !== undefined && !isWholeNumber(rawQueueNumber)) ||
+      (channelingStatus !== undefined && (typeof channelingStatus !== "string" || !channelingStatus.trim())) ||
+      (allocatedRoom !== undefined && typeof allocatedRoom !== "string") ||
+      (allocatedNurse !== undefined && typeof allocatedNurse !== "string");
+    if (badInput) return res.status(400).json({ msg: "Some of the doctor status values are not valid." });
+    const currentQueueNumber = rawQueueNumber === undefined ? undefined : Number(rawQueueNumber);
+
     let doctor = await Doctor.findById(req.params.id);
 
     if (!doctor) return res.status(404).json({ msg: "Doctor not found" });
 
-    const prevArrived = !!doctor.isArrived;
+    // Nurses only check their own doctors in or out. Moving the queue goes through
+    // /api/queue/update, and room/nurse allocation is reception's job.
+    if (req.user?.role === "nurse") {
+      const onlyArrival = Object.keys(req.body || {}).every((k) => k === "isArrived" || req.body[k] === undefined);
+      if (!onlyArrival) {
+        return res.status(403).json({ msg: "Nurses can only check a doctor in or out." });
+      }
+      if (!(await isAllocatedNurse(req.user.id, doctor))) {
+        return res.status(403).json({ msg: "This doctor is not allocated to you." });
+      }
+    }
+
+    const prevArrived = isArrivedToday(doctor);
     const prevQueueNumber = doctor.currentQueueNumber || 0;
     const prevStatus = doctor.channelingStatus;
 
-    // Handle Doctor Arrival and Patient Notifications
+    // Only the request that actually checks the doctor in tells patients, so a double tap or
+    // two staff checking in at once never sends "Doctor Arrived" twice
+    let arrivedNow = false;
     if (isArrived === true && !prevArrived) {
+      arrivedNow = await claimArrival(doctor._id);
+    }
+
+    // Handle Doctor Arrival and Patient Notifications
+    if (arrivedNow) {
       try {
         const startOfDay = new Date();
         startOfDay.setHours(0, 0, 0, 0);
@@ -1471,6 +1526,7 @@ router.put("/doctors/:id/status", protect, authorize(["system_admin", "reception
 
     res.json(doctor);
   } catch (err) {
+    if (isBadIdError(err)) return res.status(400).json({ msg: "Invalid doctor id." });
     console.error("Update Doctor Status Error:", err);
     res.status(500).send("Server Error");
   }

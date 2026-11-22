@@ -40,7 +40,7 @@ const PUBLIC_DOCTOR_FIELDS = [
   "_id", "name", "fullName", "nameWithInitials", "specialization", "hospital",
   "isArrived", "lastArrivalDate", "allocatedRoom", "allocatedNurse",
   "channelingTime", "channelingStatus", "sessionStarted", "sessionEndedToday",
-  "currentQueueNumber", "averageConsultationDuration",
+  "currentQueueNumber", "averageConsultationDuration", "activeScheduleId",
 ];
 export const publicDoctor = (doctor) => {
   if (!doctor) return doctor;

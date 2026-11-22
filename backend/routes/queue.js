@@ -1,7 +1,6 @@
 import express from "express";
 import { protect, authorize } from "../middleware/authRole.js";
 import Doctor from "../models/Doctor.js";
-import Admin from "../models/Admin.js";
 
 import Appointment from "../models/Appointment.js";
 import ScheduleRequest from "../models/ScheduleRequest.js";
@@ -11,35 +10,57 @@ import { calculatePrediction, updateDoctorAverageDuration } from "../services/pr
 import { countPaidAhead, firstPaidToken, dayRange } from "../utils/queueToken.js";
 import { isArrivedToday, isSessionLive, isTodayDate } from "../utils/doctorSession.js";
 import { openSessionsToday, pickCurrentSession, applyLiveAllocation } from "../utils/liveAllocation.js";
+import { isAllocatedNurse, canViewAppointment, isWholeNumber, isBadIdError, sameId } from "../utils/queueAccess.js";
 import { emitAppointmentUpdated, emitNotification, emitDoctorQueueChanged, emitDoctorStatus } from "../utils/realtime.js";
 
 const router = express.Router();
+
+const QUEUE_ACTIONS = ["start", "end", "increment", "decrement", "complete"];
+const MOVE_ACTIONS = ["increment", "decrement", "complete"];
 
 // ==========================================
 // 1. UPDATE QUEUE (POST /api/queue/update)
 // ==========================================
 router.post("/update", protect, authorize(["doctor", "nurse", "receptionist", "system_admin"]), async (req, res) => {
   try {
-    const { doctorId, currentServingNumber, action, appointmentId } = req.body;
-    
+    const { doctorId, currentServingNumber, action, appointmentId } = req.body || {};
+
+    if (!doctorId) return res.status(400).json({ msg: "A doctor is required." });
+    if (action !== undefined && action !== null && action !== "" && !QUEUE_ACTIONS.includes(action)) {
+      return res.status(400).json({ msg: "Unknown queue action." });
+    }
+    const hasTarget = currentServingNumber !== undefined && currentServingNumber !== null;
+    if (hasTarget && !isWholeNumber(currentServingNumber)) {
+      return res.status(400).json({ msg: "The token number must be a whole number of 0 or more." });
+    }
+    const target = hasTarget ? Number(currentServingNumber) : undefined;
+
+    // A doctor may only run their own queue
+    if (req.user?.role === "doctor" && String(doctorId) !== String(req.user.id)) {
+      return res.status(403).json({ msg: "You can only manage your own queue." });
+    }
+
     let doctor = await Doctor.findById(doctorId);
     if (!doctor) return res.status(404).json({ msg: "Doctor not found" });
 
-    const prevServing = doctor.currentQueueNumber || 0;
+    let prevServing = doctor.currentQueueNumber || 0;
     let releasedNurse = "";
     let endedSessionId = null;
+    let notifyStart = false;
+    let movedByThisRequest = false;
 
     // Today's open sessions, earliest first; the live room/nurse always follows one of them
     const open = await openSessionsToday(doctor._id);
     if (!doctor.sessionEndedToday) applyLiveAllocation(doctor, open);
 
     // A nurse may only run the queue of a doctor allocated to them (reception/admin/doctor are not limited)
-    if (req.user?.role === "nurse") {
-      const nurse = await Admin.findById(req.user.id).select("name");
-      const mine = String(doctor.allocatedNurse || "").trim().toLowerCase();
-      if (!nurse || !mine || mine !== String(nurse.name || "").trim().toLowerCase()) {
-        return res.status(403).json({ msg: "This doctor is not allocated to you." });
-      }
+    if (req.user?.role === "nurse" && !(await isAllocatedNurse(req.user.id, doctor, open))) {
+      return res.status(403).json({ msg: "This doctor is not allocated to you." });
+    }
+
+    const moving = MOVE_ACTIONS.includes(action) || (!["start", "end"].includes(action) && hasTarget);
+    if (moving && !isSessionLive(doctor)) {
+      return res.status(400).json({ msg: "Start the session before moving the queue." });
     }
 
     if (action === "start") {
@@ -53,7 +74,13 @@ router.post("/update", protect, authorize(["doctor", "nurse", "receptionist", "s
         return res.status(400).json({ msg: "All of this doctor's sessions today have been completed." });
       }
       // Resuming after the doctor was checked out and back in keeps the token being served
-      const resuming = doctor.sessionStarted && doctor.currentQueueNumber > 0;
+      const resuming = doctor.sessionStarted && sameId(doctor.activeScheduleId, session._id) && doctor.currentQueueNumber > 0;
+      // Only the request that actually starts the session tells patients (a double tap must not notify twice)
+      const claim = await Doctor.updateOne(
+        { _id: doctor._id, $or: [{ sessionStarted: { $ne: true } }, { activeScheduleId: { $ne: session._id } }] },
+        { $set: { sessionStarted: true, activeScheduleId: session._id } }
+      );
+      notifyStart = claim.modifiedCount === 1;
       doctor.sessionEndedToday = false;
       doctor.sessionStarted = true;
       doctor.activeScheduleId = session._id;
@@ -66,6 +93,16 @@ router.post("/update", protect, authorize(["doctor", "nurse", "receptionist", "s
     } else if (action === "end") {
       // End only the session in progress; the doctor's later sessions today stay open
       const session = pickCurrentSession(open, doctor) || open[0] || null;
+      // A second "end" (double tap, or two staff) must not end the NEXT session as well
+      if (doctor.sessionStarted && session) {
+        const claim = await Doctor.updateOne(
+          { _id: doctor._id, sessionStarted: true, activeScheduleId: session._id },
+          { $set: { sessionStarted: false } }
+        );
+        if (claim.modifiedCount !== 1) {
+          return res.status(409).json({ msg: "This session has already been ended." });
+        }
+      }
       const remaining = open.filter(s => !session || String(s._id) !== String(session._id));
       const nextSession = remaining.find(s => new Date(s.endTime) > new Date()) || remaining[0] || null;
 
@@ -88,33 +125,82 @@ router.post("/update", protect, authorize(["doctor", "nurse", "receptionist", "s
           req.io.emit("scheduleUpdated", session);
         }
       }
-    } else if (currentServingNumber !== undefined) {
-      doctor.currentQueueNumber = currentServingNumber;
-    }
-
-    if (action === "increment") {
-      doctor.currentQueueNumber = prevServing + 1;
+    } else if (action === "increment") {
+      // Atomic, so simultaneous presses each move the queue by one
+      const updated = await Doctor.findOneAndUpdate(
+        { _id: doctor._id },
+        { $inc: { currentQueueNumber: 1 } },
+        { returnDocument: "after" }
+      );
+      movedByThisRequest = true;
+      prevServing = (updated?.currentQueueNumber || 1) - 1;
+      doctor.currentQueueNumber = updated?.currentQueueNumber ?? prevServing + 1;
+      doctor.unmarkModified?.("currentQueueNumber");
     } else if (action === "decrement") {
-      doctor.currentQueueNumber = Math.max(0, prevServing - 1);
+      const updated = await Doctor.findOneAndUpdate(
+        { _id: doctor._id, currentQueueNumber: { $gt: 0 } },
+        { $inc: { currentQueueNumber: -1 } },
+        { returnDocument: "after" }
+      );
+      if (updated) {
+        prevServing = updated.currentQueueNumber + 1;
+        doctor.currentQueueNumber = updated.currentQueueNumber;
+      } else {
+        doctor.currentQueueNumber = 0;
+      }
+      doctor.unmarkModified?.("currentQueueNumber");
+    } else if (hasTarget) {
+      // Move only if nobody else moved the queue since this screen last saw it; when two
+      // staff press "+" together, the second press is a no-op instead of a second set of alerts
+      const claim = await Doctor.updateOne(
+        { _id: doctor._id, currentQueueNumber: prevServing },
+        { $set: { currentQueueNumber: target } }
+      );
+      if (claim.modifiedCount === 1) {
+        movedByThisRequest = true;
+      } else {
+        const latest = await Doctor.findById(doctor._id);
+        const now = latest?.currentQueueNumber || 0;
+        if (now !== target) {
+          // The queue moved elsewhere: the latest press wins, as before
+          await Doctor.updateOne({ _id: doctor._id }, { $set: { currentQueueNumber: target } });
+          prevServing = now;
+          movedByThisRequest = true;
+        } else {
+          prevServing = now;
+        }
+      }
+      doctor.currentQueueNumber = target;
+      doctor.unmarkModified?.("currentQueueNumber");
     }
 
     await doctor.save();
 
-    // Log consultation history on completion
+    // Log consultation history on completion. Atomic, so it happens once per patient even
+    // when two screens complete the same booking; cancelled or already completed bookings,
+    // and bookings from another session of the day, are never completed here.
     if (appointmentId && action === "complete") {
-      const appt = await Appointment.findById(appointmentId);
-      if (appt && String(appt.doctorId) === String(doctor._id)) {
-        appt.status = "completed";
-        appt.consultationEndTime = new Date();
-        await appt.save();
-
+      const filter = {
+        _id: appointmentId,
+        doctorId: doctor._id,
+        status: { $nin: ["completed", "cancelled"] },
+      };
+      if (doctor.activeScheduleId) {
+        filter.$or = [{ scheduleId: doctor.activeScheduleId }, { scheduleId: { $exists: false } }, { scheduleId: null }];
+      }
+      const appt = await Appointment.findOneAndUpdate(
+        filter,
+        { $set: { status: "completed", consultationEndTime: new Date() } },
+        { returnDocument: "after" }
+      );
+      if (appt) {
         if (req.io) {
           emitAppointmentUpdated(req.io, appt);
         }
 
-        const startTime = appt.consultationStartTime || appt.checkInTime || appt.date;
+        const startTime = new Date(appt.consultationStartTime || appt.checkInTime || appt.date);
         const duration = Math.round((new Date().getTime() - startTime.getTime()) / (60 * 1000));
-        
+
         await ConsultationHistory.create({
           doctorId: appt.doctorId,
           patientId: appt.patientId,
@@ -122,7 +208,7 @@ router.post("/update", protect, authorize(["doctor", "nurse", "receptionist", "s
           actualDuration: duration > 0 ? duration : 10,
           startHour: startTime.getHours(),
           dayOfWeek: startTime.getDay(),
-          delayMinutes: Math.max(0, Math.round((startTime.getTime() - appt.date.getTime()) / (60 * 1000)))
+          delayMinutes: Math.max(0, Math.round((startTime.getTime() - new Date(appt.date).getTime()) / (60 * 1000)))
         });
 
         // Recalculate average
@@ -155,7 +241,7 @@ router.post("/update", protect, authorize(["doctor", "nurse", "receptionist", "s
         allocatedNurse: doctor.allocatedNurse,
         lastUpdated: new Date()
       });
-      
+
       const startOfDay = new Date();
       startOfDay.setHours(0, 0, 0, 0);
       const endOfDay = new Date();
@@ -186,6 +272,7 @@ router.post("/update", protect, authorize(["doctor", "nurse", "receptionist", "s
           const diff = patientToken === doctor.currentQueueNumber ? 0 : patientToken > doctor.currentQueueNumber ? peopleAhead : -1;
 
           if (action === "start") {
+            if (!notifyStart) continue;
             const notif = await Notification.create({
               userId: appt.patientId,
               type: "reminder",
@@ -194,7 +281,7 @@ router.post("/update", protect, authorize(["doctor", "nurse", "receptionist", "s
               metadata: { doctorId: doctor._id, appointmentId: appt._id, currentQueue: doctor.currentQueueNumber }
             });
             emitNotification(req.io, notif);
-          } else if (doctor.currentQueueNumber > prevServing) {
+          } else if (movedByThisRequest && doctor.currentQueueNumber > prevServing) {
             if (diff === 3) {
               const notif = await Notification.create({
                 userId: appt.patientId,
@@ -232,6 +319,7 @@ router.post("/update", protect, authorize(["doctor", "nurse", "receptionist", "s
 
     res.json(doctor);
   } catch (err) {
+    if (isBadIdError(err)) return res.status(400).json({ msg: "Invalid doctor or appointment id." });
     console.error("Queue Update Error:", err);
     res.status(500).send("Server Error");
   }
@@ -239,23 +327,31 @@ router.post("/update", protect, authorize(["doctor", "nurse", "receptionist", "s
 
 // ==========================================
 // 2. GET PATIENT QUEUE STATUS (GET /api/queue/patient/:patientId)
+// A patient sees only their own bookings; their doctor and hospital staff may look any up.
 // ==========================================
 router.get("/patient/:patientId", protect, async (req, res) => {
   try {
+    // Patients always get their own bookings, whatever id is in the path
+    const isPatient = req.user?.role === "patient";
+
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
     let appt = null;
     if (req.query.appointmentId) {
       appt = await Appointment.findById(req.query.appointmentId);
+      if (appt && !canViewAppointment(req.user, appt)) {
+        return res.status(403).json({ msg: "Not authorized" });
+      }
     }
 
     if (!appt) {
-      const candidatePatientIds = [req.params.patientId, req.user?.id].filter(Boolean);
+      const candidatePatientIds = isPatient ? [req.user.id] : [req.params.patientId];
       appt = await Appointment.findOne({
         patientId: { $in: candidatePatientIds },
         date: { $gte: today },
-        status: { $ne: "cancelled" }
+        status: { $ne: "cancelled" },
+        ...(req.user?.role === "doctor" ? { doctorId: req.user.id } : {})
       }).sort({ date: 1 });
     }
 
@@ -291,6 +387,7 @@ router.get("/patient/:patientId", protect, async (req, res) => {
       lastUpdated: new Date()
     });
   } catch (err) {
+    if (isBadIdError(err)) return res.status(400).json({ msg: "Invalid appointment id." });
     console.error("Patient Queue Status Error:", err);
     res.status(500).send("Server Error");
   }
@@ -325,6 +422,7 @@ router.get("/doctor/:doctorId/live", protect, async (req, res) => {
       activeAppointmentsCount: activeAppts.length
     });
   } catch (err) {
+    if (isBadIdError(err)) return res.status(400).json({ msg: "Invalid doctor id." });
     console.error("Doctor Live Queue Error:", err);
     res.status(500).send("Server Error");
   }

@@ -470,7 +470,6 @@ export default function LabAssistantDashboard() {
           <DashboardRoleHeader
             role="lab_assistant"
             userName={labUserName}
-            subtitle="Search for a patient and upload lab reports, scan results, or prescriptions."
           />
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">

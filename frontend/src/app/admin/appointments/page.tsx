@@ -1,5 +1,6 @@
 "use client";
 
+import { localDateKey } from "@/lib/queueSession";
 import { isValidPhone, PHONE_HINT } from "@/lib/phone";
 import { confirmDialog } from "@/lib/confirmDialog";
 import { useLiveRefresh } from "@/lib/useLiveRefresh";
@@ -1282,7 +1283,7 @@ const fetchNextPatientId = async () => {
                               <DatePicker
                                 value={formData.dob}
                                 onChange={(v) => setFormData({ ...formData, dob: v })}
-                                max={new Date().toISOString().substring(0, 10)}
+                                max={localDateKey()}
                                 placeholder="Select date of birth"
                                 displayFormat="d MMM yyyy"
                                 withYearPicker

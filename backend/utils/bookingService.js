@@ -30,6 +30,10 @@ export const sendBookingError = (res, err, fallback = "Something went wrong. Ple
   if (err instanceof BookingError) {
     return res.status(err.status).json({ msg: err.message });
   }
+  // A malformed id in the URL or body is the caller's mistake, not a server error
+  if (err?.name === "CastError" || err?.name === "BSONError") {
+    return res.status(400).json({ msg: "Invalid id." });
+  }
   console.error(fallback, err);
   return res.status(500).json({ msg: fallback });
 };

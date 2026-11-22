@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { CalendarDays, Clock, DoorOpen, Sparkles, Stethoscope, Users } from "lucide-react";
 import PatientSummaryModal from "./PatientSummaryModal";
+import { isInCurrentSession, isInSession, roomLabel } from "@/lib/queueSession";
 
 interface NurseTodayAssignmentsProps {
     nurseName?: string;
@@ -44,11 +45,15 @@ const formatTime = (value: string | Date) =>
 export default function NurseTodayAssignments({ nurseName, assignedDoctors, appointments, schedules, compact = false }: NurseTodayAssignmentsProps) {
     const [summaryFor, setSummaryFor] = useState<{ id: string; name?: string; queueNumber?: number } | null>(null);
 
-    const getTodayPatients = (doctorId: string) =>
+    // Today's paid patients of one session (sessionId) or of the doctor's current session
+    const getTodayPatients = (doctorId: string, sessionId?: string) =>
         appointments
             .filter(appt => {
                 const apptDocId = appt.doctorId?._id || appt.doctorId;
-                return apptDocId === doctorId && isToday(appt.date) && appt.status !== "cancelled" && appt.paymentStatus?.toLowerCase() === "paid";
+                if (!(apptDocId === doctorId && isToday(appt.date) && appt.status !== "cancelled" && appt.paymentStatus?.toLowerCase() === "paid")) return false;
+                return sessionId
+                    ? isInSession(appt, sessionId)
+                    : isInCurrentSession(appt, assignedDoctors.find(d => d._id === doctorId));
             })
             .sort((a, b) => (a.queueNumber || 9999) - (b.queueNumber || 9999));
 
@@ -72,7 +77,7 @@ export default function NurseTodayAssignments({ nurseName, assignedDoctors, appo
                 timeSlot: `${formatTime(s.startTime)} – ${formatTime(s.endTime)}`,
                 sortKey: new Date(s.startTime).getTime(),
                 currentQueueNumber: liveDoc?.currentQueueNumber || 0,
-                patients: getTodayPatients(doctorId),
+                patients: getTodayPatients(doctorId, s._id),
             });
         });
 
@@ -143,7 +148,7 @@ export default function NurseTodayAssignments({ nurseName, assignedDoctors, appo
                                 <div>
                                     <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Room</p>
                                     <p className="text-sm font-bold text-slate-800 flex items-center gap-1.5">
-                                        <DoorOpen className="h-3.5 w-3.5 text-cyan-600 shrink-0" /> {row.room || "Unassigned"}
+                                        <DoorOpen className="h-3.5 w-3.5 text-cyan-600 shrink-0" /> {roomLabel(row.room) || "Unassigned"}
                                     </p>
                                 </div>
                                 <div className={compact ? "" : "col-span-2 sm:col-span-4 lg:col-span-2"}>

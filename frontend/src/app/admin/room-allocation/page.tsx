@@ -1,5 +1,6 @@
 "use client";
 
+import { localDateKey } from "@/lib/queueSession";
 import { confirmDialog } from "@/lib/confirmDialog";
 import { notify } from "@/lib/notify";
 import { useLiveRefresh } from "@/lib/useLiveRefresh";
@@ -475,7 +476,7 @@ export default function RoomAllocation() {
   
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedDate, setSelectedDate] = useState<string>(() => {
-    return new Date().toISOString().split("T")[0];
+    return localDateKey(); // hospital-local date; UTC showed yesterday from midnight to 5:30 AM
   });
   
   const [viewMode, setViewMode] = useState<"grid" | "list" | "requests">("grid");

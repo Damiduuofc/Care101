@@ -46,6 +46,7 @@ const fresh = () => {
     sessions: [mk("s1", 9, 12, "Nimali", "Room 1"), mk("s2", 16, 19, "Kamal", "Room 2")],
     appts: [appt("a1", 1), appt("a2", 2, "pending"), appt("a3", 3), appt("a4", 4)],
     history: [],
+    notifs: [],
   };
   emitted = [];
 };
@@ -65,7 +66,36 @@ before(async () => {
     sort: async () => db.appts.filter((a) => a.paymentStatus === "paid" && a.status !== "completed")
       .sort((a, b) => a.queueNumber - b.queueNumber)[0] || null,
   });
-  Notification.create = async (d) => ({ ...d, _id: "n" });
+  // Minimal Mongo-style filter/update for the atomic writes the queue route makes
+  const matches = (doc, f) => Object.entries(f).every(([k, v]) => {
+    if (k === "$or") return v.some((sub) => matches(doc, sub));
+    const val = doc[k];
+    if (v === null) return val == null;
+    if (v && typeof v === "object" && !(v instanceof Date)) {
+      return Object.entries(v).every(([op, x]) =>
+        op === "$ne" ? String(val) !== String(x)
+          : op === "$gt" ? val > x
+          : op === "$lt" ? val < x
+          : op === "$nin" ? !x.includes(val)
+          : op === "$exists" ? (val !== undefined) === x
+          : false);
+    }
+    return String(val) === String(v);
+  });
+  const apply = (doc, u) => {
+    let changed = false;
+    for (const [k, v] of Object.entries(u.$set || {})) { if (doc[k] !== v) changed = true; doc[k] = v; }
+    for (const [k, v] of Object.entries(u.$inc || {})) { doc[k] = (doc[k] || 0) + v; changed = true; }
+    return changed;
+  };
+  Doctor.updateOne = async (f, u) => ({ modifiedCount: matches(db.doctor, f) && apply(db.doctor, u) ? 1 : 0 });
+  Doctor.findOneAndUpdate = async (f, u) => (matches(db.doctor, f) ? (apply(db.doctor, u), db.doctor) : null);
+  Appointment.findOneAndUpdate = async (f, u) => {
+    const a = db.appts.find((x) => matches(x, f));
+    if (a) apply(a, u);
+    return a || null;
+  };
+  Notification.create = async (d) => { db.notifs.push(d); return { ...d, _id: "n" }; };
   ConsultationHistory.create = async (d) => { db.history.push(d); return d; };
   ConsultationHistory.find = () => ({ sort: () => ({ limit: async () => [] }) });
 
@@ -229,4 +259,78 @@ test("Q-17 patients ahead / notifications use paid tokens only", async () => {
   const toDoctorRoom = evt("queueUpdated").filter(([, p]) => p.patientQueueNumber !== undefined);
   const a3 = toDoctorRoom.find(([, p]) => p.patientQueueNumber === 3)[1];
   assert.equal(a3.peopleAhead, 1); // token 1 ahead; unpaid token 2 skipped
+});
+
+// ── Fixes from the QA run (17 Nov 2026) ──
+
+test("Q-18 a doctor can only run their own queue", async () => {
+  assert.equal((await call("doctor", "d2", { action: "start" })).code, 403);
+  assert.equal(db.doctor.sessionStarted, false);
+  assert.equal((await call("doctor", "d1", { action: "start" })).code, 200);
+});
+
+test("Q-19 the queue cannot move before the session is started", async () => {
+  for (const body of [{ action: "increment" }, { action: "decrement" }, { currentServingNumber: 3 }, { action: "complete", appointmentId: "a1" }]) {
+    assert.equal((await call("nurse", "n1", body)).code, 400);
+  }
+  assert.equal(db.doctor.currentQueueNumber, 0);
+  assert.equal(db.appts[0].status, "confirmed");
+});
+
+test("Q-20 bad input is a 400, not a server error", async () => {
+  await call("nurse", "n1", { action: "start" });
+  for (const body of [{ currentServingNumber: "abc" }, { currentServingNumber: -5 }, { currentServingNumber: 1.5 }, { action: "jump" }]) {
+    assert.equal((await call("nurse", "n1", body)).code, 400);
+  }
+  assert.equal(db.doctor.currentQueueNumber, 1);
+});
+
+test("Q-21 a cancelled booking is never marked completed", async () => {
+  await call("nurse", "n1", { action: "start" });
+  db.appts[0].status = "cancelled";
+  await call("nurse", "n1", { action: "complete", appointmentId: "a1", currentServingNumber: 3 });
+  assert.equal(db.appts[0].status, "cancelled");
+  assert.equal(db.history.length, 0);
+});
+
+test("Q-22 completing the same booking twice logs one consultation", async () => {
+  await call("nurse", "n1", { action: "start" });
+  await Promise.all([
+    call("nurse", "n1", { action: "complete", appointmentId: "a1", currentServingNumber: 3 }),
+    call("receptionist", "r1", { action: "complete", appointmentId: "a1", currentServingNumber: 3 }),
+  ]);
+  assert.equal(db.history.length, 1);
+  assert.equal(db.doctor.currentQueueNumber, 3);
+});
+
+test("Q-23 a booking from another session of the day is not completed", async () => {
+  db.appts[3].scheduleId = "s2"; // token 4 belongs to the evening session
+  await call("nurse", "n1", { action: "start" });
+  await call("nurse", "n1", { action: "complete", appointmentId: "a4", currentServingNumber: 5 });
+  assert.equal(db.appts[3].status, "confirmed");
+  assert.equal(db.history.length, 0);
+});
+
+test("Q-24 starting twice sends 'Session Started' once; ending twice does not end the next session", async () => {
+  await Promise.all([call("nurse", "n1", { action: "start" }), call("nurse", "n1", { action: "start" })]);
+  const started = db.notifs.filter((n) => n.title === "Channeling Session Started" && n.userId === "pa1");
+  assert.equal(started.length, 1);
+  assert.equal((await call("nurse", "n1", { action: "end" })).code, 200);
+  db.doctor.sessionStarted = true; // a stale second screen still thinks the morning session is live
+  db.doctor.activeScheduleId = "s1";
+  assert.equal((await call("receptionist", "r1", { action: "end" })).code, 409);
+  assert.equal(db.sessions[1].sessionEnded, false);
+});
+
+test("Q-25 simultaneous increments are not lost", async () => {
+  await call("nurse", "n1", { action: "start" });
+  await Promise.all(Array.from({ length: 5 }, () => call("nurse", "n1", { action: "increment" })));
+  assert.equal(db.doctor.currentQueueNumber, 6);
+});
+
+test("Q-26 a patient cannot read another patient's queue status", async () => {
+  const get = (path, user) => fetch(`${base}/api/queue/patient/${path}`, { headers: { authorization: `Bearer ${tok(user, "patient")}` } });
+  assert.equal((await get("pa4?appointmentId=a4", "pa1")).status, 403);
+  assert.equal((await get("x?appointmentId=a4", "pa1")).status, 403);
+  assert.equal((await get("pa4?appointmentId=a4", "pa4")).status, 200);
 });

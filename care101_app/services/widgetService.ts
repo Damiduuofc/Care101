@@ -177,8 +177,9 @@ export const WidgetService = {
 
         if (isOurDoc) {
           const currentServing = updatedDoc.currentQueueNumber ?? lastWidgetPayload.ongoingToken ?? 0;
-          const myTokenNum = Number(lastWidgetPayload.myToken) || 0;
-          const peopleAhead = Math.max(0, myTokenNum - Number(currentServing));
+          // Keep the server's paid-only count; the sync below brings the new one
+          // (my token - current token would also count unpaid tokens)
+          const peopleAhead = Number(lastWidgetPayload.peopleAhead ?? 0);
           const isArrived =
             updatedDoc.isArrived !== undefined
               ? !!updatedDoc.isArrived
@@ -265,7 +266,10 @@ export const WidgetService = {
 
         if (isOurDoc && !lastWidgetPayload.awaitingPayment) {
           const myTokenNum = Number(lastWidgetPayload.myToken) || 0;
-          const peopleAhead = Math.max(0, myTokenNum - Number(payload.currentToken));
+          // The doctor-room event for this patient's own token carries the server's paid-only
+          // count; otherwise keep the last one until the sync below brings the new one
+          const ownEvent = payload.patientQueueNumber !== undefined && Number(payload.patientQueueNumber) === myTokenNum;
+          const peopleAhead = Number(ownEvent ? payload.peopleAhead : lastWidgetPayload.peopleAhead ?? 0);
           // Only a running session means "queue"; otherwise keep the current state so the
           // widget (and the alerts based on it) do not flip back and forth before the sync below
           const state = payload.sessionEndedToday

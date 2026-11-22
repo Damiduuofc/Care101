@@ -22,6 +22,7 @@ import { clearAdminSession, getAdminToken, getAdminUser } from "@/lib/adminSessi
 import { io, Socket } from "socket.io-client";
 import { playDingSound } from "@/lib/soundUtils";
 import { isDelayAlertForCurrentUser } from "@/lib/delayAlerts";
+import { roomLabel } from "@/lib/queueSession";
 import NurseHeader from "@/components/admin/NurseHeader";
 import { useSidebar } from "@/components/admin/SidebarContext";
 
@@ -353,7 +354,6 @@ export default function NurseDoctorArrivals() {
                                     {soundEnabled ? (
                                         <div className="flex items-center gap-1.5">
                                             <Volume2 className="h-3.5 w-3.5 text-emerald-600" />
-                                            <span className="hidden sm:inline">Chime ON</span>
                                         </div>
                                     ) : (
                                         <div className="flex items-center gap-1.5">
@@ -398,23 +398,14 @@ export default function NurseDoctorArrivals() {
                                                 <span className="font-bold text-sm text-slate-800">Doctor Delay Alerts</span>
                                             </div>
                                             <div className="flex items-center gap-2">
-                                                <button
-                                                    type="button"
-                                                    onClick={simulateTestDelayAlert}
-                                                    className="text-[11px] text-amber-700 hover:text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200/80 px-2 py-0.5 rounded-lg font-bold flex items-center gap-1 transition-all active:scale-95"
-                                                    title="Simulate delay alert popup & chime for nurse"
-                                                >
-                                                    <Sparkles className="h-3 w-3 text-amber-600" />
-                                                    <span>Simulate Alert</span>
-                                                </button>
+                                          
                                                 <button
                                                     type="button"
                                                     onClick={() => playDingSound()}
                                                     className="text-xs text-cyan-600 hover:text-cyan-800 font-bold flex items-center gap-1"
                                                     title="Test alert chime sound"
                                                 >
-                                                    <Volume2 className="h-3 w-3" />
-                                                    <span>Test Sound</span>
+                                                
                                                 </button>
                                                 {notifications.length > 0 && (
                                                     <button 
@@ -455,7 +446,7 @@ export default function NurseDoctorArrivals() {
                                                             </Badge>
                                                         </div>
                                                         <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
-                                                            <span>{n.allocatedRoom ? `Room ${n.allocatedRoom}` : "Room TBD"}</span>
+                                                            <span>{roomLabel(n.allocatedRoom) || "Room TBD"}</span>
                                                             <span>{new Date(n.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                                                         </div>
                                                     </div>
@@ -586,7 +577,7 @@ export default function NurseDoctorArrivals() {
                                                 <div className="mt-3 text-[11px] text-slate-500 flex flex-wrap items-center gap-3">
                                                     <span className="flex items-center gap-1 font-medium text-slate-700">
                                                         <DoorOpen className="h-3 w-3 text-cyan-600" />
-                                                        {doc.allocatedRoom ? `Room ${doc.allocatedRoom}` : "No Room"}
+                                                        {roomLabel(doc.allocatedRoom) || "No Room"}
                                                     </span>
                                                     {doc.allocatedNurse && (
                                                         <span className="flex items-center gap-1 text-slate-600">
@@ -680,7 +671,7 @@ export default function NurseDoctorArrivals() {
                                     <div className="mt-3 pt-3 border-t border-slate-200/60 grid grid-cols-2 gap-2 text-xs text-slate-600">
                                         <div>
                                             <span className="text-[10px] uppercase font-bold text-slate-400 block">Assigned Room</span>
-                                            <span className="font-semibold text-slate-700">{activeModalAlert.allocatedRoom ? `Room ${activeModalAlert.allocatedRoom}` : "TBD"}</span>
+                                            <span className="font-semibold text-slate-700">{activeModalAlert.allocatedRoom ? roomLabel(activeModalAlert.allocatedRoom) : "TBD"}</span>
                                         </div>
                                         <div>
                                             <span className="text-[10px] uppercase font-bold text-slate-400 block">Clinic Time</span>

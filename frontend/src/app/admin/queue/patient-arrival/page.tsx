@@ -17,6 +17,7 @@ import { clearAdminSession, getAdminToken, getAdminUser } from "@/lib/adminSessi
 import { io } from "socket.io-client";
 import { playDingSound } from "@/lib/soundUtils";
 import { isDelayAlertForCurrentUser } from "@/lib/delayAlerts";
+import { isInCurrentSession } from "@/lib/queueSession";
 import NurseHeader from "@/components/admin/NurseHeader";
 import { useSidebar } from "@/components/admin/SidebarContext";
 
@@ -243,6 +244,8 @@ export default function NursePatientArrivals() {
             const apptDocId = appt.doctorId?._id || appt.doctorId;
             const isAssigned = assignedDoctorIds.includes(apptDocId);
             if (!isAssigned) return false;
+            // Today: only the session the doctor is running now, not their other sessions today
+            if (isToday(appt.date) && !isInCurrentSession(appt, doctors.find(d => d._id === apptDocId))) return false;
 
             // Apply Search filter
             const query = searchTerm.toLowerCase();
@@ -287,7 +290,9 @@ export default function NursePatientArrivals() {
                 const dateB = new Date(b.date).getTime();
                 comparison = dateA - dateB;
             }
-            return sortOrder === "asc" ? comparison : -comparison;
+            if (comparison !== 0) return sortOrder === "asc" ? comparison : -comparison;
+            // Same session: always in token order
+            return (a.queueNumber || 9999) - (b.queueNumber || 9999);
         });
 
     const formatTime = (timeStr: string) => {
@@ -306,7 +311,8 @@ export default function NursePatientArrivals() {
 
     const nurseAppointments = appointments.filter(appt => {
         const apptDocId = appt.doctorId?._id || appt.doctorId;
-        return assignedDoctorIds.includes(apptDocId);
+        if (!assignedDoctorIds.includes(apptDocId)) return false;
+        return !isToday(appt.date) || isInCurrentSession(appt, doctors.find(d => d._id === apptDocId));
     });
     const todayAppointments = nurseAppointments.filter(appt => isToday(appt.date));
     const arrivedTodayCount = todayAppointments.filter(appt => appt.arrived).length;
