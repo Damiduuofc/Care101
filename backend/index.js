@@ -23,7 +23,7 @@ import financeRoutes from "./routes/finance.js";
 import surgeryRecordRoutes from "./routes/surgeryRecords.js";
 import chatRoutes from "./routes/chatRoutes.js";
 import adminRoutes from "./routes/adminRoutes.js";
-import paymentRoutes from "./routes/payments.js"; // <--- Import this
+import paymentRoutes, { stripeWebhookHandler } from "./routes/payments.js"; // <--- Import this
 import instructionRoutes, { handlePatientInstructionsView } from "./routes/instructionRoutes.js";
 import patientsRoutes from "./routes/patients.js"; // <--- NEW: Patients management
 import scheduleRequestRoutes from "./routes/scheduleRequests.js"; // <--- NEW: Schedule Requests
@@ -166,6 +166,9 @@ app.use(cors({
   ]
 }));
 
+
+// Stripe webhook needs the raw request body for signature verification (must run before express.json)
+app.post("/api/payments/webhook", express.raw({ type: "application/json" }), stripeWebhookHandler);
 
 // Increase payload size (images, files)
 // Gzip JSON responses (large lists shrink ~10x over ngrok / mobile networks)

@@ -123,8 +123,8 @@ export const getSessionAvailability = async (schedule, doctor = null) => {
   };
 };
 
-export const assertSessionHasRoom = async (schedule) => {
-  const availability = await getSessionAvailability(schedule);
+export const assertSessionHasRoom = async (schedule, doctor = null) => {
+  const availability = await getSessionAvailability(schedule, doctor);
   if (availability.isFull) {
     throw new BookingError("Sorry, this session is full. Please choose another session.");
   }
@@ -185,7 +185,7 @@ export const createBooking = async ({ patientId, schedule, visitType, reason, io
   if (!doctor) throw new BookingError("Doctor not found.", 404);
 
   await assertNoDuplicateBooking(patientId, schedule);
-  await assertSessionHasRoom(schedule);
+  await assertSessionHasRoom(schedule, doctor);
 
   const fees = getChannelingFees(doctor);
   const doctorName = doctor.fullName || doctor.name || schedule.doctorName || "Doctor";
@@ -208,22 +208,23 @@ export const createBooking = async ({ patientId, schedule, visitType, reason, io
   await saveWithToken(appointment);
   await rollbackIfOverbooked(appointment, schedule);
 
-  const bill = await Bill.create({
-    patientId,
-    appointmentId: appointment._id,
-    title: `Consultation - ${doctorName}`,
-    type: "Appointment",
-    amount: fees.total,
-    status: "Pending",
-    date: new Date()
-  });
-
-  await notify(
-    io, patientId, "appointment", "Booking Reserved",
-    `Token #${appointment.queueNumber} with ${doctorName} on ${formatDay(appointment.date)} is reserved. ` +
-    `Pay LKR ${fees.total.toLocaleString()} by ${formatTime(appointment.holdExpiresAt)} to keep your place.`,
-    { appointmentId: appointment._id }
-  );
+  const [bill] = await Promise.all([
+    Bill.create({
+      patientId,
+      appointmentId: appointment._id,
+      title: `Consultation - ${doctorName}`,
+      type: "Appointment",
+      amount: fees.total,
+      status: "Pending",
+      date: new Date()
+    }),
+    notify(
+      io, patientId, "appointment", "Booking Reserved",
+      `Token #${appointment.queueNumber} with ${doctorName} on ${formatDay(appointment.date)} is reserved. ` +
+      `Pay LKR ${fees.total.toLocaleString()} by ${formatTime(appointment.holdExpiresAt)} to keep your place.`,
+      { appointmentId: appointment._id }
+    )
+  ]);
 
   emitAppointmentUpdated(io, appointment);
   return { appointment, bill, fees };
@@ -414,12 +415,15 @@ export const rescheduleAppointment = async (appointment, newScheduleId, { io } =
 };
 
 // Releases unpaid bookings whose hold ran out. A card payment that succeeded at the last
-// moment is recorded instead of being cancelled.
+// moment is recorded instead of being cancelled, and an active 3DS challenge gets a brief grace window.
+const ACTIVE_CHECKOUT_GRACE_MS = 5 * 60 * 1000;
+
 export const releaseExpiredHolds = async (io) => {
+  const now = new Date();
   const expired = await Appointment.find({
     status: "pending",
     paymentStatus: { $ne: "paid" },
-    holdExpiresAt: { $lte: new Date() }
+    holdExpiresAt: { $lte: now }
   }).limit(200);
 
   for (const appointment of expired) {
@@ -432,6 +436,9 @@ export const releaseExpiredHolds = async (io) => {
           continue;
         }
         if (result.pending) continue;
+        const withinGrace = appointment.holdExpiresAt &&
+          (now.getTime() - new Date(appointment.holdExpiresAt).getTime() < ACTIVE_CHECKOUT_GRACE_MS);
+        if (withinGrace && result.status === "requires_action") continue;
       }
       await cancelAppointment(appointment, {
         byStaff: true,

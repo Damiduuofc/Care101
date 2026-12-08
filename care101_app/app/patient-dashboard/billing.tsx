@@ -24,7 +24,7 @@ import {
 } from 'lucide-react-native';
 import { useAuth } from '@/context/auth';
 import { useStripe } from '@stripe/stripe-react-native';
-import { payBill } from '@/services/billPayment';
+import { apiHeaders, payBill } from '@/services/billPayment';
 
 const API_URL = process.env.EXPO_PUBLIC_API_URL;
 
@@ -40,12 +40,10 @@ export default function BillingScreen() {
     const [filter, setFilter] = useState<'All' | 'Pending' | 'Paid'>('All');
 
     const fetchBills = async () => {
+        if (!token) return;
         try {
             const response = await fetch(`${API_URL}/payments/my-bills`, {
-                headers: {
-                    'Authorization': `Bearer ${token}`,
-                    'Content-Type': 'application/json'
-                }
+                headers: apiHeaders(token)
             });
             if (response.ok) {
                 const data = await response.json();
@@ -74,7 +72,7 @@ export default function BillingScreen() {
     }, [bills, filter]);
 
     const handlePayBill = async (bill: any) => {
-        if (!token) return;
+        if (!token || paying) return;
         setPaying(bill._id);
         try {
             const result = await payBill(token, bill._id, { initPaymentSheet, presentPaymentSheet });
@@ -148,9 +146,9 @@ export default function BillingScreen() {
                         </View>
                     ) : (
                         <TouchableOpacity 
-                            style={styles.payButton} 
+                            style={[styles.payButton, paying !== null && paying !== item._id && { opacity: 0.6 }]} 
                             onPress={() => handlePayBill(item)}
-                            disabled={paying === item._id}
+                            disabled={paying !== null}
                         >
                             {paying === item._id ? (
                                 <ActivityIndicator size="small" color="#fff" />

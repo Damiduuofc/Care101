@@ -25,7 +25,7 @@ import {
 } from 'lucide-react-native';
 import { useAuth } from '@/context/auth';
 import { useStripe } from '@stripe/stripe-react-native';
-import { payBill } from '@/services/billPayment';
+import { apiHeaders, payBill } from '@/services/billPayment';
 
 const API_URL = process.env.EXPO_PUBLIC_API_URL;
 
@@ -83,7 +83,7 @@ export default function MyAppointmentsScreen() {
         if (!token) return;
         try {
             const response = await fetch(`${API_URL}/appointments/my-appointments`, {
-                headers: { Authorization: `Bearer ${token}` }
+                headers: apiHeaders(token, false)
             });
             if (response.ok) {
                 const data = await response.json();
@@ -111,7 +111,7 @@ export default function MyAppointmentsScreen() {
     }, [appointments, tab]);
 
     const handlePay = async (appt: any) => {
-        if (!token || !appt.bill?._id) return;
+        if (!token || !appt.bill?._id || busyId) return;
         setBusyId(appt._id);
         try {
             const result = await payBill(token, appt.bill._id, { initPaymentSheet, presentPaymentSheet });
@@ -131,6 +131,7 @@ export default function MyAppointmentsScreen() {
     };
 
     const handleCancel = (appt: any) => {
+        if (!token || busyId) return;
         const paid = appt.paymentStatus === 'paid';
         Alert.alert(
             'Cancel this booking?',
@@ -146,7 +147,7 @@ export default function MyAppointmentsScreen() {
                         try {
                             const response = await fetch(`${API_URL}/appointments/cancel/${appt._id}`, {
                                 method: 'PUT',
-                                headers: { Authorization: `Bearer ${token}` }
+                                headers: apiHeaders(token, false)
                             });
                             if (!response.ok) {
                                 Alert.alert('Could Not Cancel', await readError(response, 'Please try again.'));
@@ -174,13 +175,14 @@ export default function MyAppointmentsScreen() {
     };
 
     const openReschedule = async (appt: any) => {
+        if (!token || busyId) return;
         setRescheduleFor(appt);
         setSessions([]);
         setLoadingSessions(true);
         try {
             const doctorId = appt.doctorId?._id || appt.doctorId;
             const response = await fetch(`${API_URL}/schedule-requests/doctor/${doctorId}/approved`, {
-                headers: { Authorization: `Bearer ${token}` }
+                headers: apiHeaders(token, false)
             });
             if (response.ok) {
                 const data = await response.json();
@@ -196,7 +198,7 @@ export default function MyAppointmentsScreen() {
 
     const confirmReschedule = (session: any) => {
         const appt = rescheduleFor;
-        if (!appt) return;
+        if (!appt || !token || busyId) return;
         Alert.alert(
             'Move booking?',
             `Move to ${formatDay(session.startTime)}, ${formatTime(session.startTime)} – ${formatTime(session.endTime)}? ` +
@@ -211,10 +213,7 @@ export default function MyAppointmentsScreen() {
                         try {
                             const response = await fetch(`${API_URL}/appointments/reschedule/${appt._id}`, {
                                 method: 'PUT',
-                                headers: {
-                                    Authorization: `Bearer ${token}`,
-                                    'Content-Type': 'application/json'
-                                },
+                                headers: apiHeaders(token),
                                 body: JSON.stringify({ scheduleId: session._id })
                             });
                             if (!response.ok) {

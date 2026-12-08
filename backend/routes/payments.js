@@ -1,15 +1,34 @@
 import express from "express";
 import { auth } from "../middleware/auth.js";
+import Appointment from "../models/Appointment.js";
 import Bill from "../models/Bill.js";
 import {
   stripe,
   getOrCreateBillIntent,
   verifyIntentForBill,
   markBillPaid,
-  reconcilePendingBills
+  reconcilePendingBills,
+  handleStripeWebhookEvent
 } from "../utils/paymentService.js";
 
 const router = express.Router();
+
+export const stripeWebhookHandler = async (req, res) => {
+  const sig = req.headers["stripe-signature"];
+  if (!sig || !Buffer.isBuffer(req.body)) {
+    return res.status(400).json({ msg: "Invalid Stripe webhook payload" });
+  }
+  try {
+    await handleStripeWebhookEvent(req.body, sig, req.io);
+    return res.json({ received: true });
+  } catch (err) {
+    const status = err.status || 400;
+    console.error("Stripe webhook error:", err.message);
+    return res.status(status).json({ msg: err.message });
+  }
+};
+
+router.post("/webhook", express.raw({ type: "application/json" }), stripeWebhookHandler);
 
 // 1. GET ALL MY BILLS (Pending & Paid)
 router.get("/my-bills", auth, async (req, res) => {
@@ -100,7 +119,10 @@ router.put("/pay-bill/:billId", auth, async (req, res) => {
     }
 
     if (bill.status === "Paid") {
-      return res.json({ msg: "Bill already paid", bill });
+      const appointment = bill.appointmentId
+        ? await Appointment.findById(bill.appointmentId).select("queueNumber").lean()
+        : null;
+      return res.json({ msg: "Bill already paid", bill, queueNumber: appointment?.queueNumber || null });
     }
 
     // A bill is only ever marked paid after Stripe confirms the payment

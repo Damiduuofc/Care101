@@ -14,25 +14,25 @@ type RoleMeta = {
 export const ROLE_META: Record<string, RoleMeta> = {
   system_admin: {
     label: "System Admin",
-    dashboard: "System Admin Dashboard",
+    dashboard: "System Admin Desk",
     description: "",
     icon: ShieldCheck,
   },
   nurse: {
     label: "Nurse",
-    dashboard: "Nurse Dashboard",
+    dashboard: "Nurse Desk",
     description: "Today's OPD queue",
     icon: HeartPulse,
   },
   receptionist: {
     label: "Receptionist",
-    dashboard: "Receptionist Dask",
+    dashboard: "Receptionist Desk",
     description: "",
     icon: ConciergeBell,
   },
   lab_assistant: {
     label: "Lab Assistant",
-    dashboard: "Lab Assistant Dashboard",
+    dashboard: "Lab Assistant Desk",
     description: "",
     icon: FlaskConical,
   },

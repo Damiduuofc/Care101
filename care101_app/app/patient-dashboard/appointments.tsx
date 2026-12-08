@@ -34,7 +34,7 @@ import {
 } from 'lucide-react-native';
 import { useAuth } from '@/context/auth';
 import { useStripe } from '@stripe/stripe-react-native';
-import { payBill, waitForModalDismiss } from '@/services/billPayment';
+import { apiHeaders, payBill, waitForModalDismiss } from '@/services/billPayment';
 
 const API_URL = process.env.EXPO_PUBLIC_API_URL;
 
@@ -92,10 +92,7 @@ export default function BookAppointmentScreen() {
             setLoadingSchedules(true);
             try {
                 const response = await fetch(`${API_URL}/schedule-requests/doctor/${selectedDoctor._id}/approved`, {
-                    headers: {
-                        'Authorization': `Bearer ${token}`,
-                        'Content-Type': 'application/json'
-                    }
+                    headers: apiHeaders(token)
                 });
                 if (response.ok) {
                     const data = await response.json();
@@ -168,10 +165,7 @@ export default function BookAppointmentScreen() {
         const fetchDoctors = async () => {
             try {
                 const response = await fetch(`${API_URL}/doctors/list`, {
-                    headers: {
-                        'Authorization': `Bearer ${token}`,
-                        'Content-Type': 'application/json'
-                    }
+                    headers: apiHeaders(token)
                 });
                 if (response.ok) {
                     const data = await response.json();
@@ -216,15 +210,12 @@ export default function BookAppointmentScreen() {
     }, [doctors, selectedDepartment, searchQuery]);
 
     const handleConfirmPress = async () => {
-        if (missingDetail) return;
+        if (missingDetail || !token || submitting) return;
         setSubmitting(true);
         try {
             const response = await fetch(`${API_URL}/appointments/check-booking`, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${token}`
-                },
+                headers: apiHeaders(token),
                 body: JSON.stringify({
                     doctorId: selectedDoctor._id,
                     scheduleId: selectedSession._id
@@ -248,18 +239,17 @@ export default function BookAppointmentScreen() {
 
     // Creates the appointment. Always booked as unpaid: payment is attached to its bill afterwards,
     // so a failed booking can never leave the patient charged with no appointment.
-    const createBooking = useCallback(async () => {
+    const createBooking = useCallback(async (includePaymentIntent = false) => {
+        if (!token) throw new Error('Session expired. Please sign in again.');
         const response = await fetch(`${API_URL}/appointments/book`, {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${token}`
-            },
+            headers: apiHeaders(token),
             body: JSON.stringify({
                 doctorId: selectedDoctor._id,
                 scheduleId: selectedSession._id,
                 visitType,
-                reason: reason.trim()
+                reason: reason.trim(),
+                includePaymentIntent
             })
         });
 
@@ -272,10 +262,11 @@ export default function BookAppointmentScreen() {
     const goToDashboard = [{ text: 'OK', onPress: () => router.replace('/patient-dashboard') }];
 
     const handlePayLater = async () => {
+        if (!token || submitting) return;
         setShowPaymentModal(false);
         setSubmitting(true);
         try {
-            const booking = await createBooking();
+            const booking = await createBooking(false);
             const payBy = booking.holdExpiresAt ? formatTime(booking.holdExpiresAt) : null;
             Alert.alert(
                 `Token #${booking.queueNumber} reserved`,
@@ -295,11 +286,12 @@ export default function BookAppointmentScreen() {
     };
 
     const handlePayNow = async () => {
-        if (!token) return;
+        if (!token || submitting) return;
         setShowPaymentModal(false);
         setSubmitting(true);
         try {
-            const booking = await createBooking();
+            // Create the booking + Stripe PaymentIntent in one server call while the RN modal animates out
+            const [booking] = await Promise.all([createBooking(true), waitForModalDismiss()]);
             if (!booking.billId) {
                 Alert.alert(
                     'Booking Received',
@@ -309,8 +301,12 @@ export default function BookAppointmentScreen() {
                 return;
             }
 
-            await waitForModalDismiss();
-            const result = await payBill(token, booking.billId, { initPaymentSheet, presentPaymentSheet });
+            const result = await payBill(
+                token,
+                booking.billId,
+                { initPaymentSheet, presentPaymentSheet },
+                booking.paymentIntent
+            );
 
             if (result.status === 'paid') {
                 Alert.alert(
@@ -725,8 +721,9 @@ export default function BookAppointmentScreen() {
                         <Text style={styles.modalSubtitle}>How would you like to pay?</Text>
 
                         <TouchableOpacity
-                            style={[styles.paymentOption, { backgroundColor: '#06b6d4' }]}
+                            style={[styles.paymentOption, { backgroundColor: '#06b6d4' }, submitting && { opacity: 0.7 }]}
                             onPress={handlePayNow}
+                            disabled={submitting}
                         >
                             <CreditCard color="#fff" size={24} />
                             <View style={{ marginLeft: 12, flex: 1 }}>
@@ -739,8 +736,9 @@ export default function BookAppointmentScreen() {
                         </TouchableOpacity>
 
                         <TouchableOpacity
-                            style={[styles.paymentOption, { backgroundColor: '#f1f5f9' }]}
+                            style={[styles.paymentOption, { backgroundColor: '#f1f5f9' }, submitting && { opacity: 0.7 }]}
                             onPress={handlePayLater}
+                            disabled={submitting}
                         >
                             <ClockIcon color="#475569" size={24} />
                             <View style={{ marginLeft: 12, flex: 1 }}>

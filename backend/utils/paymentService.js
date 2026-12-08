@@ -12,17 +12,22 @@ import { assignQueueToken } from "./queueToken.js";
 import { emitAppointmentUpdated, emitNotification } from "./realtime.js";
 import { HOSPITAL_CHANNELING_FEE } from "../config/fees.js";
 
-export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+export const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, {
+  timeout: 10000,
+  maxNetworkRetries: 2
+});
 
 // Stripe amounts are in the smallest currency unit (LKR cents)
 export const toStripeAmount = (amount) => Math.round(Number(amount) * 100);
 
 const HOSPITAL_NAME = "Suwasevana";
 
-// Intents that can still be paid with the same client secret
-const REUSABLE_INTENT_STATUSES = ["requires_payment_method", "requires_confirmation", "requires_action"];
+// Only reuse an untouched PaymentIntent; intents stuck in requires_action / requires_confirmation
+// from an interrupted 3DS or confirmation attempt can fail when re-presented in PaymentSheet.
+const REUSABLE_INTENT_STATUSES = ["requires_payment_method"];
+const STALE_INTENT_STATUSES = ["requires_confirmation", "requires_action"];
 
-// Returns a PaymentIntent for the bill, reusing the bill's existing one when it can still be paid
+// Returns a PaymentIntent for the bill, reusing an untouched one when possible
 // (so a retried or repeated "Pay" never creates a second charge for the same bill).
 export const getOrCreateBillIntent = async (bill) => {
   if (bill.paymentIntentId) {
@@ -33,6 +38,9 @@ export const getOrCreateBillIntent = async (bill) => {
       }
       if (REUSABLE_INTENT_STATUSES.includes(existing.status) && existing.amount === toStripeAmount(bill.amount)) {
         return existing;
+      }
+      if (STALE_INTENT_STATUSES.includes(existing.status)) {
+        stripe.paymentIntents.cancel(existing.id).catch(() => {});
       }
     } catch (err) {
       console.error("Failed to retrieve existing PaymentIntent:", err.message);
@@ -66,10 +74,10 @@ export const verifyIntentForBill = async (bill, paymentIntentId) => {
     return { ok: false, reason: "Payment does not belong to this bill" };
   }
   if (intent.status === "processing") {
-    return { ok: false, pending: true, reason: "Payment is still processing" };
+    return { ok: false, pending: true, status: intent.status, reason: "Payment is still processing" };
   }
   if (intent.status !== "succeeded") {
-    return { ok: false, reason: `Payment not completed (${intent.status})` };
+    return { ok: false, status: intent.status, reason: `Payment not completed (${intent.status})` };
   }
   if (intent.amount_received < toStripeAmount(bill.amount)) {
     return { ok: false, reason: "Paid amount does not match the bill" };
@@ -83,19 +91,24 @@ const recordChannelingIncome = async (appointment, totalAmount, sign = 1) => {
   const doctorIncome = sign * (totalAmount > HOSPITAL_CHANNELING_FEE ? totalAmount - HOSPITAL_CHANNELING_FEE : 0);
   const date = new Date(appointment.date);
 
-  let doctorFinance = await HospitalFinance.findOne({ doctorId: appointment.doctorId, name: HOSPITAL_NAME });
-  if (!doctorFinance) {
-    doctorFinance = new HospitalFinance({ doctorId: appointment.doctorId, name: HOSPITAL_NAME, records: [] });
-  }
-  doctorFinance.records.unshift({ type: "channeling", date, patients: 1, income: doctorIncome });
-  await doctorFinance.save();
-
-  let systemFinance = await HospitalFinance.findOne({ doctorId: null, name: HOSPITAL_NAME });
-  if (!systemFinance) {
-    systemFinance = new HospitalFinance({ doctorId: null, name: HOSPITAL_NAME, records: [] });
-  }
-  systemFinance.records.unshift({ type: "channeling", date, patients: 1, income: hospitalIncome });
-  await systemFinance.save();
+  await Promise.all([
+    HospitalFinance.findOneAndUpdate(
+      { doctorId: appointment.doctorId, name: HOSPITAL_NAME },
+      {
+        $setOnInsert: { doctorId: appointment.doctorId, name: HOSPITAL_NAME },
+        $push: { records: { $each: [{ type: "channeling", date, patients: 1, income: doctorIncome }], $position: 0 } }
+      },
+      { upsert: true }
+    ),
+    HospitalFinance.findOneAndUpdate(
+      { doctorId: null, name: HOSPITAL_NAME },
+      {
+        $setOnInsert: { doctorId: null, name: HOSPITAL_NAME },
+        $push: { records: { $each: [{ type: "channeling", date, patients: 1, income: hospitalIncome }], $position: 0 } }
+      },
+      { upsert: true }
+    )
+  ]);
 };
 
 export const reverseChannelingIncome = (appointment, totalAmount) =>
@@ -140,30 +153,32 @@ export const markBillPaid = async (billId, paymentIntentId, io) => {
         await assignQueueToken(appointment);
       }
       await appointment.save();
-
-      try {
-        await recordChannelingIncome(appointment, appointment.amount || bill.amount);
-      } catch (finErr) {
-        console.error("Finance Update Failed:", finErr);
-      }
-
-      emitAppointmentUpdated(io, appointment);
     }
   }
 
-  try {
-    const notif = await Notification.create({
+  const sideEffects = [];
+  if (appointment && appointment.paymentStatus === "paid") {
+    sideEffects.push(
+      recordChannelingIncome(appointment, appointment.amount || bill.amount)
+        .catch(finErr => console.error("Finance Update Failed:", finErr))
+    );
+    emitAppointmentUpdated(io, appointment);
+  }
+
+  sideEffects.push(
+    Notification.create({
       userId: bill.patientId,
       type: "payment",
       title: "Payment Confirmed",
       message: appointment?.queueNumber
         ? `Payment Successful! LKR ${bill.amount} paid for ${bill.title}. Your queue token is #${appointment.queueNumber}.`
         : `Payment Successful! LKR ${bill.amount} paid for ${bill.title}.`
-    });
-    emitNotification(io, notif);
-  } catch (notifErr) {
-    console.error("Payment notification error:", notifErr);
-  }
+    })
+      .then(notif => emitNotification(io, notif))
+      .catch(notifErr => console.error("Payment notification error:", notifErr))
+  );
+
+  await Promise.all(sideEffects);
 
   // Generate PDF and email receipt in the background
   (async () => {
@@ -209,17 +224,44 @@ export const reconcilePendingBills = async (patientId, io) => {
     patientId,
     status: "Pending",
     paymentIntentId: { $exists: true, $ne: null }
-  });
+  }).sort({ date: -1 }).limit(5).lean();
 
-  for (const bill of pendingBills) {
-    try {
-      const result = await verifyIntentForBill(bill);
-      if (result.ok) {
-        await markBillPaid(bill._id, result.intent.id, io);
-        console.log(`✅ Recovered unrecorded payment for bill ${bill._id}`);
+  if (!pendingBills.length) return;
+
+  await Promise.allSettled(
+    pendingBills.map(async (bill) => {
+      try {
+        const result = await verifyIntentForBill(bill);
+        if (result.ok) {
+          await markBillPaid(bill._id, result.intent.id, io);
+          console.log(`✅ Recovered unrecorded payment for bill ${bill._id}`);
+        }
+      } catch (err) {
+        console.error(`Payment reconciliation failed for bill ${bill._id}:`, err.message);
       }
-    } catch (err) {
-      console.error(`Payment reconciliation failed for bill ${bill._id}:`, err.message);
+    })
+  );
+};
+
+// Handles Stripe webhook events so payments are confirmed server-side even if the app drops offline.
+export const handleStripeWebhookEvent = async (rawBody, signature, io) => {
+  const secret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!secret) {
+    throw Object.assign(new Error("Stripe webhook secret not configured"), { status: 503 });
+  }
+  const event = stripe.webhooks.constructEvent(rawBody, signature, secret);
+  if (event.type === "payment_intent.succeeded") {
+    const intent = event.data.object;
+    const billId = intent?.metadata?.billId;
+    if (billId) {
+      const bill = await Bill.findById(billId);
+      if (bill && bill.status === "Pending") {
+        const verified = await verifyIntentForBill(bill, intent.id);
+        if (verified.ok) {
+          await markBillPaid(bill._id, intent.id, io);
+        }
+      }
     }
   }
+  return event;
 };

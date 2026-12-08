@@ -1,6 +1,6 @@
 import express from "express";
 import { countPaidAhead, dayRange } from "../utils/queueToken.js";
-import { reconcilePendingBills } from "../utils/paymentService.js";
+import { getOrCreateBillIntent, reconcilePendingBills } from "../utils/paymentService.js";
 import Appointment from "../models/Appointment.js";
 import Bill from "../models/Bill.js";
 import Notification from "../models/Notification.js";
@@ -71,7 +71,7 @@ router.post("/check-booking", protect, async (req, res) => {
 // ==========================================
 router.post("/book", protect, authorize(["patient"]), async (req, res) => {
   try {
-    const { doctorId, scheduleId, date, visitType, reason } = req.body;
+    const { doctorId, scheduleId, date, visitType, reason, includePaymentIntent } = req.body;
     if (!doctorId || (!scheduleId && !date)) {
       return res.status(400).json({ msg: "Doctor and session are required" });
     }
@@ -85,7 +85,20 @@ router.post("/book", protect, authorize(["patient"]), async (req, res) => {
       io: req.io
     });
 
-    res.status(201).json({ ...appointment.toObject(), billId: bill._id, fees });
+    let paymentIntent = null;
+    if (includePaymentIntent && bill && bill.amount > 0) {
+      try {
+        const intent = await getOrCreateBillIntent(bill);
+        paymentIntent = {
+          clientSecret: intent.client_secret,
+          paymentIntentId: intent.id
+        };
+      } catch (intentErr) {
+        console.error("Inline payment intent creation failed (will fall back to /payments/create-intent):", intentErr.message);
+      }
+    }
+
+    res.status(201).json({ ...appointment.toObject(), billId: bill._id, fees, ...(paymentIntent ? { paymentIntent } : {}) });
   } catch (err) {
     return sendBookingError(res, err, "Booking failed. Please try again.");
   }
