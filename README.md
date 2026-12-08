@@ -4,7 +4,7 @@
 [![Node.js Version](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](https://nodejs.org/)
 [![Next.js](https://img.shields.io/badge/Next.js-15-black?logo=next.js&logoColor=white)](https://nextjs.org/)
 [![Expo](https://img.shields.io/badge/Expo-55-000020?logo=expo&logoColor=white)](https://expo.dev/)
-[![App Version](https://img.shields.io/badge/app-v2.2.4-blue.svg)](https://github.com/damiduuofc/Care101/releases)
+[![App Version](https://img.shields.io/badge/app-v2.4.1-blue.svg)](https://github.com/damiduuofc/Care101/releases)
 
 </div>
 
@@ -220,7 +220,7 @@ The [Build Android APK](.github/workflows/build-apk.yml) workflow builds the mob
 - Can be run manually from the Actions tab (release or debug build, optional API URL override, optional GitHub Release)
 - Needs these repository secrets: `EXPO_PUBLIC_API_URL`, `EXPO_PUBLIC_OPENROUTER_API_KEY`, `EXPO_PUBLIC_STRIPE_PUBLISHABLE_KEY`
 
-To publish a release, tag a version (e.g. `v2.2.4`) and push the tag; the APK is attached to the GitHub Release.
+To publish a release, tag a version (e.g. `v2.4.1`) and push the tag. The Android APK and iOS simulator app are attached to a draft GitHub Release, which is published as the latest release after both builds complete.
 
 ---
 
